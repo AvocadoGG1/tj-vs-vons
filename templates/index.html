@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Market Matchup</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,300;9..144,400;9..144,600;9..144,700&family=Manrope:wght@400;500;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+  </head>
+  <body>
+    <div class="page-shell">
+      <div class="glow glow-left"></div>
+      <div class="glow glow-right"></div>
+
+      <header class="hero">
+        <p class="eyebrow">Trader Joe's vs Vons</p>
+        <h1>Search once. See both carts.</h1>
+        <p class="hero-copy">
+          Type a grocery item and compare live search matches from both stores, side-by-side,
+          with price, unit pricing, and direct product links.
+        </p>
+
+        <form class="search-form" action="/" method="get">
+          <label class="sr-only" for="q">Search for a grocery item</label>
+          <input
+            id="q"
+            name="q"
+            type="search"
+            placeholder="Try: greek yogurt, avocados, almond milk"
+            value="{{ query }}"
+            autocomplete="off"
+          >
+          <button type="submit">Compare Prices</button>
+        </form>
+
+        {% if validation_error %}
+          <div class="status-banner warning">{{ validation_error }}</div>
+        {% endif %}
+      </header>
+
+      {% if query and store_results %}
+        <section class="summary-strip">
+          {% for store_name, result in store_results.items() %}
+            <article class="store-pill">
+              <span class="store-pill__label">{{ store_name }}</span>
+              <strong>{{ result.listings|length }} matches</strong>
+              <a href="{{ result.search_url }}" target="_blank" rel="noreferrer">Open {{ store_name }} search</a>
+              {% if result.error %}
+                <span class="store-pill__error">Search issue: {{ result.error }}</span>
+              {% endif %}
+            </article>
+          {% endfor %}
+        </section>
+
+        {% if comparison_rows %}
+          <section class="results-header">
+            <div>
+              <p class="eyebrow">Search results</p>
+              <h2>Best matches for "{{ query }}"</h2>
+            </div>
+            <p class="legend">
+              Green ribbons mark the cheaper option when both stores return a price.
+            </p>
+          </section>
+
+          <section class="comparison-table" aria-label="Comparison results">
+            {% for row in comparison_rows %}
+              <article class="comparison-row">
+                <div class="product-card {% if row.cheaper_store == "Trader Joe's" %}is-cheaper{% endif %}">
+                  <div class="card-topline">
+                    <span class="store-tag store-tag--tj">Trader Joe's</span>
+                    {% if row.cheaper_store == "Trader Joe's" %}
+                      <span class="price-badge">Cheaper</span>
+                    {% elif row.cheaper_store == "Tie" and row.trader_joes and row.vons %}
+                      <span class="price-badge neutral">Same price</span>
+                    {% endif %}
+                  </div>
+
+                  {% if row.trader_joes %}
+                    <h3>{{ row.trader_joes.name }}</h3>
+                    <p class="price">{{ row.trader_joes.price|money }}</p>
+                    <p class="unit-price">
+                      {{ row.trader_joes.unit_price or "Unit price not listed" }}
+                    </p>
+                    <a href="{{ row.trader_joes.url }}" target="_blank" rel="noreferrer">Open product</a>
+                  {% else %}
+                    <div class="missing-state">
+                      <h3>No Trader Joe's match</h3>
+                      <p>This search did not return a comparable result from Trader Joe's.</p>
+                    </div>
+                  {% endif %}
+                </div>
+
+                <div class="versus-marker">vs</div>
+
+                <div class="product-card {% if row.cheaper_store == "Vons" %}is-cheaper{% endif %}">
+                  <div class="card-topline">
+                    <span class="store-tag store-tag--vons">Vons</span>
+                    {% if row.cheaper_store == "Vons" %}
+                      <span class="price-badge">Cheaper</span>
+                    {% elif row.cheaper_store == "Tie" and row.trader_joes and row.vons %}
+                      <span class="price-badge neutral">Same price</span>
+                    {% endif %}
+                  </div>
+
+                  {% if row.vons %}
+                    <h3>{{ row.vons.name }}</h3>
+                    <p class="price">{{ row.vons.price|money }}</p>
+                    <p class="unit-price">
+                      {{ row.vons.unit_price or "Unit price not listed" }}
+                    </p>
+                    <a href="{{ row.vons.url }}" target="_blank" rel="noreferrer">Open product</a>
+                  {% else %}
+                    <div class="missing-state">
+                      <h3>No Vons match</h3>
+                      <p>This search did not return a comparable result from Vons.</p>
+                    </div>
+                  {% endif %}
+                </div>
+              </article>
+            {% endfor %}
+          </section>
+        {% else %}
+          <section class="empty-state">
+            <h2>No results yet for "{{ query }}"</h2>
+            <p>Try a broader term, or use the direct store search links above if the stores are blocking automation from this machine.</p>
+          </section>
+        {% endif %}
+      {% else %}
+        <section class="intro-grid">
+          <article>
+            <p class="eyebrow">What it shows</p>
+            <h2>Product name, price, unit price, and the direct listing page.</h2>
+          </article>
+          <article>
+            <p class="eyebrow">How it behaves</p>
+            <h2>Missing items stay visible, and request failures surface as friendly warnings.</h2>
+          </article>
+        </section>
+      {% endif %}
+    </div>
+  </body>
+</html>
