@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import time
 from decimal import Decimal, InvalidOperation
 from json import JSONDecodeError
 from typing import Any
@@ -18,6 +20,17 @@ try:
 except ImportError:  # pragma: no cover - exercised in real runtime only
     PlaywrightTimeoutError = RuntimeError
     sync_playwright = None
+
+try:
+    from selenium import webdriver
+    from selenium.common.exceptions import TimeoutException as SeleniumTimeoutException
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.support.ui import WebDriverWait
+except ImportError:  # pragma: no cover - exercised in real runtime only
+    webdriver = None
+    SeleniumTimeoutException = RuntimeError
+    By = None
+    WebDriverWait = None
 
 MONEY_PATTERN = re.compile(r"\$\s*(\d+(?:\.\d{1,2})?)")
 UNIT_PRICE_PATTERN = re.compile(
@@ -42,9 +55,17 @@ Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
 """
 
 
-def parse_price(value: str | int | float | None) -> Decimal | None:
+VONS_API_HEADERS = {
+    "ocp-apim-subscription-key": "e914eec9448c4d5eb672debf5011cf8f",
+    "accept": "application/json",
+}
+
+
+def parse_price(value: str | int | float | Decimal | None) -> Decimal | None:
     if value is None:
         return None
+    if isinstance(value, Decimal):
+        return value
     if isinstance(value, (int, float)):
         return Decimal(str(value))
 
@@ -102,6 +123,23 @@ def blocked_response_message(store_name: str, html: str) -> str | None:
                 "Try opening the store search page directly from the link below."
             )
     return None
+
+
+def format_unit_price_value(price_per: Any, unit: str | None) -> str | None:
+    amount = parse_price(price_per)
+    if amount is None:
+        return None
+    if not unit:
+        return f"${amount:.2f}"
+    normalized_unit = unit.lower()
+    return f"${amount:.2f} / {normalized_unit}"
+
+
+def env_flag(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 class BaseStoreScraper:
@@ -351,12 +389,284 @@ class TraderJoesScraper(BaseStoreScraper):
     search_url_template = "https://www.traderjoes.com/home/search?q={query}"
     product_href_fragment = "/home/products/"
 
+    def fetch_html(self, url: str) -> str:
+        if self.should_use_selenium_profile():
+            return self.fetch_html_with_selenium_profile(url)
+        return super().fetch_html(url)
+
+    def should_use_selenium_profile(self) -> bool:
+        if env_flag("TJ_USE_SELENIUM_PROFILE"):
+            return True
+        return bool(os.getenv("TJ_USER_DATA_DIR"))
+
+    def fetch_html_with_selenium_profile(self, url: str) -> str:
+        if webdriver is None:
+            raise RuntimeError(
+                "Trader Joe's Selenium mode is enabled, but selenium is not installed. "
+                "Run `pip install -r requirements.txt` first."
+            )
+
+        driver = self.build_selenium_driver()
+        try:
+            driver.get(url)
+            time.sleep(self.selenium_initial_wait_seconds())
+            self.dismiss_common_banners_selenium(driver)
+
+            manual_wait_seconds = self.selenium_manual_wait_seconds()
+            if manual_wait_seconds > 0:
+                time.sleep(manual_wait_seconds)
+
+            self.dismiss_common_banners_selenium(driver)
+            self.wait_for_tj_page(driver)
+            return driver.page_source
+        finally:
+            if not env_flag("TJ_KEEP_BROWSER_OPEN"):
+                driver.quit()
+
+    def build_selenium_driver(self):
+        browser_name = os.getenv("TJ_BROWSER", "chrome").strip().lower()
+        headless = env_flag("TJ_HEADLESS")
+        user_data_dir = os.getenv("TJ_USER_DATA_DIR")
+        profile_dir = os.getenv("TJ_PROFILE_DIR")
+        binary = os.getenv("TJ_BROWSER_BINARY")
+
+        if browser_name == "edge":
+            options = webdriver.EdgeOptions()
+        else:
+            options = webdriver.ChromeOptions()
+
+        if binary:
+            options.binary_location = binary
+        if user_data_dir:
+            options.add_argument(f"--user-data-dir={user_data_dir}")
+        if profile_dir:
+            options.add_argument(f"--profile-directory={profile_dir}")
+        if headless:
+            options.add_argument("--headless=new")
+
+        options.add_argument("--disable-blink-features=AutomationControlled")
+        options.add_argument("--start-maximized")
+        options.add_argument("--lang=en-US")
+
+        if browser_name == "edge":
+            driver = webdriver.Edge(options=options)
+        elif browser_name == "chrome":
+            options.add_experimental_option("excludeSwitches", ["enable-automation"])
+            options.add_experimental_option("useAutomationExtension", False)
+            driver = webdriver.Chrome(options=options)
+        else:
+            raise RuntimeError(
+                "Unsupported TJ_BROWSER value. Use `chrome` or `edge` for Trader Joe's Selenium mode."
+            )
+
+        driver.set_page_load_timeout(int(os.getenv("TJ_PAGE_LOAD_TIMEOUT", "45")))
+        return driver
+
+    def dismiss_common_banners_selenium(self, driver) -> None:
+        if By is None:
+            return
+
+        for label in ("Necessary Only", "Continue", "Accept", "Allow all", "I agree", "Got it"):
+            try:
+                buttons = driver.find_elements(
+                    By.XPATH,
+                    (
+                        "//button[contains("
+                        "translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), "
+                        f"'{label.lower()}')]"
+                    ),
+                )
+                if not buttons:
+                    continue
+                driver.execute_script("arguments[0].click();", buttons[0])
+                time.sleep(0.5)
+            except Exception:
+                continue
+
+    def wait_for_tj_page(self, driver) -> None:
+        if WebDriverWait is None:
+            return
+
+        wait_seconds = int(os.getenv("TJ_READY_TIMEOUT", "20"))
+
+        def page_ready(current_driver) -> bool:
+            html = current_driver.page_source
+            if self.product_href_fragment in html:
+                return True
+            return any(marker in html for marker in BLOCKED_MARKERS)
+
+        try:
+            WebDriverWait(driver, wait_seconds).until(page_ready)
+        except SeleniumTimeoutException:
+            pass
+
+    def selenium_initial_wait_seconds(self) -> float:
+        return float(os.getenv("TJ_INITIAL_WAIT_SECONDS", "3"))
+
+    def selenium_manual_wait_seconds(self) -> float:
+        return float(os.getenv("TJ_MANUAL_WAIT_SECONDS", "10"))
+
 
 class VonsScraper(BaseStoreScraper):
     store_name = "Vons"
     base_url = "https://www.vons.com"
     search_url_template = "https://www.vons.com/shop/search-results.html?q={query}"
     product_href_fragment = "/shop/product-details."
+
+    def search(self, query: str) -> StoreSearchResult:
+        search_url = self.search_url_template.format(query=quote_plus(query))
+        try:
+            listings = self.search_with_internal_api(query)
+            if listings:
+                return StoreSearchResult(
+                    store=self.store_name,
+                    query=query,
+                    listings=listings[: self.max_results],
+                    search_url=search_url,
+                )
+
+            fallback_listings = self.search_fallback(query)
+            fallback_error = None
+            if not fallback_listings:
+                fallback_error = (
+                    "Vons internal search returned no parsable products for this query. "
+                    "The site may be suppressing automation or no matching items were returned."
+                )
+
+            return StoreSearchResult(
+                store=self.store_name,
+                query=query,
+                listings=fallback_listings[: self.max_results],
+                search_url=search_url,
+                error=fallback_error,
+            )
+        except Exception as exc:  # pragma: no cover - depends on network/runtime
+            return StoreSearchResult(
+                store=self.store_name,
+                query=query,
+                listings=[],
+                search_url=search_url,
+                error=str(exc),
+            )
+
+    def search_with_internal_api(self, query: str) -> list[ProductListing]:
+        if sync_playwright is None:
+            return []
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                headless=True,
+                args=["--disable-blink-features=AutomationControlled"],
+            )
+            context = browser.new_context(
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+                ),
+                locale="en-US",
+                viewport={"width": 1366, "height": 768},
+            )
+            context.add_init_script(STEALTH_SCRIPT)
+            page = context.new_page()
+            page.goto(self.base_url, wait_until="domcontentloaded", timeout=30_000)
+            page.wait_for_timeout(3000)
+            self.dismiss_common_banners(page)
+            page.wait_for_timeout(1000)
+
+            store_id = page.evaluate(
+                """
+                () => {
+                  const match = document.cookie.match(/(?:^|; )SWY_SYND_USER_INFO=([^;]+)/);
+                  if (!match) return '2053';
+                  try {
+                    const parsed = JSON.parse(decodeURIComponent(match[1]));
+                    return parsed.storeId || '2053';
+                  } catch {
+                    return '2053';
+                  }
+                }
+                """
+            )
+
+            request_url = (
+                "/abs/pub/xapi/search/substitute?request-id=1234567890123"
+                f"&url={quote_plus(self.base_url)}"
+                f"&pageurl={quote_plus(self.base_url)}"
+                "&pagename=search"
+                "&rows=8"
+                "&start=0"
+                "&search-type=keyword"
+                f"&storeid={quote_plus(str(store_id))}"
+                "&featured=true"
+                f"&q={quote_plus(query)}"
+                "&channel=instore"
+                "&banner=vons"
+            )
+
+            payload = page.evaluate(
+                """
+                async ({ requestUrl, headers }) => {
+                  const controller = new AbortController();
+                  const timer = setTimeout(() => controller.abort(), 12000);
+                  try {
+                    const response = await fetch(requestUrl, {
+                      headers,
+                      credentials: 'include',
+                      signal: controller.signal,
+                    });
+                    const text = await response.text();
+                    return {
+                      ok: response.ok,
+                      status: response.status,
+                      text,
+                    };
+                  } catch (error) {
+                    return {
+                      ok: false,
+                      status: -1,
+                      text: String(error),
+                    };
+                  } finally {
+                    clearTimeout(timer);
+                  }
+                }
+                """,
+                {"requestUrl": request_url, "headers": VONS_API_HEADERS},
+            )
+            browser.close()
+
+        if not payload.get("ok"):
+            return []
+
+        try:
+            parsed = json.loads(payload["text"])
+        except JSONDecodeError:
+            return []
+
+        docs = parsed.get("response", {}).get("docs", [])
+        listings: list[ProductListing] = []
+        for doc in docs:
+            listing = self.build_listing_from_api_doc(doc)
+            if listing:
+                listings.append(listing)
+        return listings
+
+    def build_listing_from_api_doc(self, doc: dict[str, Any]) -> ProductListing | None:
+        name = str(doc.get("name") or "").strip()
+        pid = str(doc.get("pid") or doc.get("id") or "").strip()
+        if not name or not pid:
+            return None
+
+        unit = doc.get("unitOfMeasure") or doc.get("unitQuantity")
+        unit_price = format_unit_price_value(doc.get("pricePer"), unit)
+
+        return ProductListing(
+            store=self.store_name,
+            name=name,
+            price=parse_price(doc.get("price")),
+            unit_price=unit_price,
+            url=f"{self.base_url}/shop/product-details.{pid}.html",
+        )
 
     def search_fallback(self, query: str) -> list[ProductListing]:
         if sync_playwright is None:

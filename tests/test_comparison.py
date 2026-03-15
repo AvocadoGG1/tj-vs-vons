@@ -1,9 +1,18 @@
 from decimal import Decimal
+import os
 import unittest
+from unittest.mock import patch
 
 from grocery_compare.comparison import build_comparison_rows, format_price, similarity_score
 from grocery_compare.models import ProductListing
-from grocery_compare.scrapers import blocked_response_message, parse_price, parse_unit_price
+from grocery_compare.scrapers import (
+    BaseStoreScraper,
+    TraderJoesScraper,
+    VonsScraper,
+    blocked_response_message,
+    parse_price,
+    parse_unit_price,
+)
 
 
 class ComparisonTests(unittest.TestCase):
@@ -59,6 +68,60 @@ class ComparisonTests(unittest.TestCase):
         error = blocked_response_message("Trader Joe's", "<title>Access Denied</title>")
         self.assertIsNotNone(error)
         self.assertIn("blocked the automated request", error)
+
+    def test_vons_api_docs_map_to_product_listing(self):
+        scraper = VonsScraper()
+
+        listing = scraper.build_listing_from_api_doc(
+            {
+                "name": "Chobani Non-Fat Plain Greek Yogurt - 32 Oz",
+                "pid": "960038589",
+                "price": "6.99",
+                "pricePer": "0.22",
+                "unitOfMeasure": "Oz",
+            }
+        )
+
+        self.assertIsNotNone(listing)
+        self.assertEqual(listing.name, "Chobani Non-Fat Plain Greek Yogurt - 32 Oz")
+        self.assertEqual(listing.price, Decimal("6.99"))
+        self.assertEqual(listing.unit_price, "$0.22 / oz")
+        self.assertEqual(
+            listing.url,
+            "https://www.vons.com/shop/product-details.960038589.html",
+        )
+
+    def test_trader_joes_uses_selenium_when_profile_mode_enabled(self):
+        scraper = TraderJoesScraper()
+
+        with patch.dict(os.environ, {"TJ_USE_SELENIUM_PROFILE": "1"}, clear=False):
+            with patch.object(
+                TraderJoesScraper,
+                "fetch_html_with_selenium_profile",
+                return_value="<html>selenium</html>",
+            ) as selenium_fetch:
+                with patch.object(BaseStoreScraper, "fetch_html") as base_fetch:
+                    html = scraper.fetch_html("https://www.traderjoes.com/home/search?q=beef")
+
+        self.assertEqual(html, "<html>selenium</html>")
+        selenium_fetch.assert_called_once()
+        base_fetch.assert_not_called()
+
+    def test_trader_joes_uses_default_fetch_without_profile_mode(self):
+        scraper = TraderJoesScraper()
+
+        with patch.dict(os.environ, {}, clear=True):
+            with patch.object(BaseStoreScraper, "fetch_html", return_value="<html>default</html>") as base_fetch:
+                with patch.object(
+                    TraderJoesScraper,
+                    "fetch_html_with_selenium_profile",
+                    return_value="<html>selenium</html>",
+                ) as selenium_fetch:
+                    html = scraper.fetch_html("https://www.traderjoes.com/home/search?q=beef")
+
+        self.assertEqual(html, "<html>default</html>")
+        base_fetch.assert_called_once()
+        selenium_fetch.assert_not_called()
 
 
 if __name__ == "__main__":
