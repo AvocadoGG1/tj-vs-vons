@@ -20,6 +20,19 @@ STOP_WORDS = {
     "vons",
     "with",
 }
+UNIT_HINTS = ("fl oz", "oz", "lb", "gal", "qt", "pt", "ml", "l", "ct")
+CONFECTIONERY_TOKENS = {
+    "bunny",
+    "bar",
+    "bars",
+    "brownie",
+    "cake",
+    "candy",
+    "candies",
+    "chocolate",
+    "cookie",
+    "cookies",
+}
 
 
 def normalize_text(value: str) -> str:
@@ -46,6 +59,44 @@ def similarity_score(left: str, right: str) -> float:
     return (overlap_score * 0.7) + (sequence_score * 0.3)
 
 
+def unit_hint(listing: ProductListing) -> str | None:
+    source = (listing.unit_price or "").lower()
+    for hint in UNIT_HINTS:
+        if hint in source:
+            return hint
+    return None
+
+
+def listing_match_score(
+    trader_joes: ProductListing,
+    vons: ProductListing,
+    query: str = "",
+) -> float:
+    score = similarity_score(trader_joes.name, vons.name)
+    query_tokens = token_set(query)
+    if query_tokens:
+        trader_joes_tokens = token_set(trader_joes.name)
+        vons_tokens = token_set(vons.name)
+        if query_tokens <= trader_joes_tokens and query_tokens <= vons_tokens:
+            score += 0.05
+
+    trader_joes_unit = unit_hint(trader_joes)
+    vons_unit = unit_hint(vons)
+    if trader_joes_unit and trader_joes_unit == vons_unit:
+        score += 0.08
+    elif trader_joes_unit and vons_unit:
+        score -= 0.08
+
+    trader_joes_tokens = token_set(trader_joes.name)
+    vons_tokens = token_set(vons.name)
+    trader_joes_confectionery = bool(trader_joes_tokens & CONFECTIONERY_TOKENS)
+    vons_confectionery = bool(vons_tokens & CONFECTIONERY_TOKENS)
+    if trader_joes_confectionery != vons_confectionery:
+        score -= 0.14
+
+    return score
+
+
 def format_price(value: Decimal | None) -> str:
     if value is None:
         return "Price unavailable"
@@ -67,10 +118,21 @@ def determine_cheaper_store(
     return "Tie"
 
 
+def row_sort_price(row: ComparisonRow) -> Decimal:
+    if row.trader_joes and row.vons and row.trader_joes.price is not None and row.vons.price is not None:
+        return min(row.trader_joes.price, row.vons.price)
+    if row.trader_joes and row.trader_joes.price is not None:
+        return row.trader_joes.price
+    if row.vons and row.vons.price is not None:
+        return row.vons.price
+    return Decimal("999999")
+
+
 def build_comparison_rows(
     trader_joes_results: Iterable[ProductListing],
     vons_results: Iterable[ProductListing],
-    threshold: float = 0.34,
+    query: str = "",
+    threshold: float = 0.26,
 ) -> list[ComparisonRow]:
     trader_joes_items = list(trader_joes_results)
     remaining_vons = list(vons_results)
@@ -80,7 +142,7 @@ def build_comparison_rows(
         best_index = -1
         best_score = 0.0
         for index, vons_item in enumerate(remaining_vons):
-            score = similarity_score(trader_joes_item.name, vons_item.name)
+            score = listing_match_score(trader_joes_item, vons_item, query=query)
             if score > best_score:
                 best_score = score
                 best_index = index
@@ -106,4 +168,11 @@ def build_comparison_rows(
             )
         )
 
+    rows.sort(
+        key=lambda row: (
+            0 if row.trader_joes and row.vons else 1,
+            row_sort_price(row),
+            (row.trader_joes.name if row.trader_joes else row.vons.name if row.vons else ""),
+        )
+    )
     return rows

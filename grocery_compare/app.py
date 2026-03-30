@@ -35,6 +35,8 @@ def index():
     query = request.args.get("q", "").strip()
     store_results = {}
     comparison_rows = []
+    matched_rows = []
+    store_only_rows = []
     validation_error = None
 
     if query:
@@ -45,12 +47,17 @@ def index():
             comparison_rows = build_comparison_rows(
                 store_results["Trader Joe's"].listings,
                 store_results["Vons"].listings,
+                query=query,
             )
+            matched_rows = [row for row in comparison_rows if row.trader_joes and row.vons]
+            store_only_rows = [row for row in comparison_rows if not (row.trader_joes and row.vons)]
 
     return render_template(
         "index.html",
         query=query,
         store_results=store_results,
         comparison_rows=comparison_rows,
+        matched_rows=matched_rows,
+        store_only_rows=store_only_rows,
         validation_error=validation_error,
     )

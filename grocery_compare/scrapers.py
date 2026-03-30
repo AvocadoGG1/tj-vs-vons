@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import time
 from decimal import Decimal, InvalidOperation
 from json import JSONDecodeError
@@ -23,11 +26,13 @@ except ImportError:  # pragma: no cover - exercised in real runtime only
 
 try:
     from selenium import webdriver
+    from selenium.common.exceptions import SessionNotCreatedException
     from selenium.common.exceptions import TimeoutException as SeleniumTimeoutException
     from selenium.webdriver.common.by import By
     from selenium.webdriver.support.ui import WebDriverWait
 except ImportError:  # pragma: no cover - exercised in real runtime only
     webdriver = None
+    SessionNotCreatedException = RuntimeError
     SeleniumTimeoutException = RuntimeError
     By = None
     WebDriverWait = None
@@ -133,6 +138,41 @@ def format_unit_price_value(price_per: Any, unit: str | None) -> str | None:
         return f"${amount:.2f}"
     normalized_unit = unit.lower()
     return f"${amount:.2f} / {normalized_unit}"
+
+
+def normalize_display_unit(*units: Any) -> str | None:
+    unit_aliases = {
+        "fl.oz": "fl oz",
+        "floz": "fl oz",
+        "oz": "oz",
+        "lb": "lb",
+        "ct": "ct",
+        "ea": "ea",
+        "gal": "gal",
+        "ga": "gal",
+        "qt": "qt",
+        "pt": "pt",
+        "l": "l",
+        "ml": "ml",
+        "g": "g",
+        "kg": "kg",
+        "hg": "hg",
+    }
+
+    for raw_unit in units:
+        if raw_unit is None:
+            continue
+        text = str(raw_unit).strip()
+        if not text:
+            continue
+        collapsed = text.lower().replace(" ", "").replace(".", "")
+        if collapsed == "floz":
+            return "fl oz"
+        alias = unit_aliases.get(collapsed)
+        if alias:
+            return alias
+        return text.lower().replace(".", " ")
+    return None
 
 
 def env_flag(name: str, default: bool = False) -> bool:
@@ -387,17 +427,204 @@ class TraderJoesScraper(BaseStoreScraper):
     store_name = "Trader Joe's"
     base_url = "https://www.traderjoes.com"
     search_url_template = "https://www.traderjoes.com/home/search?q={query}"
-    product_href_fragment = "/home/products/"
+    product_href_fragment = "/home/products/pdp/"
+
+    def search(self, query: str) -> StoreSearchResult:
+        self.last_auto_retry_error = None
+        result = super().search(query)
+        if result.error and self.last_auto_retry_error:
+            result.error = (
+                "Trader Joe's blocked the automated request from this environment. "
+                "An automatic browser-profile retry was attempted but failed. "
+                f"{self.last_auto_retry_error} "
+                "Close Chrome or Edge and try again, or open the store search directly from the link below."
+            )
+        return result
 
     def fetch_html(self, url: str) -> str:
         if self.should_use_selenium_profile():
             return self.fetch_html_with_selenium_profile(url)
-        return super().fetch_html(url)
+
+        html = super().fetch_html(url)
+        if blocked_response_message(self.store_name, html) and self.should_auto_retry_with_profile():
+            try:
+                return self.fetch_html_with_selenium_profile(url)
+            except Exception as exc:
+                self.last_auto_retry_error = self.format_auto_retry_error(exc)
+        return html
 
     def should_use_selenium_profile(self) -> bool:
         if env_flag("TJ_USE_SELENIUM_PROFILE"):
             return True
         return bool(os.getenv("TJ_USER_DATA_DIR"))
+
+    def should_auto_retry_with_profile(self) -> bool:
+        if not env_flag("TJ_AUTO_SELENIUM_PROFILE", default=True):
+            return False
+        if webdriver is None:
+            return False
+        browser_name, user_data_dir = self.resolve_browser_profile()
+        return bool(browser_name and user_data_dir)
+
+    def browser_binary_path(self, browser_name: str) -> str | None:
+        configured_binary = os.getenv("TJ_BROWSER_BINARY")
+        if configured_binary:
+            return configured_binary if os.path.exists(configured_binary) else None
+
+        if browser_name == "edge":
+            candidates = [
+                os.path.join("C:\\", "Program Files (x86)", "Microsoft", "Edge", "Application", "msedge.exe"),
+                os.path.join("C:\\", "Program Files", "Microsoft", "Edge", "Application", "msedge.exe"),
+            ]
+        else:
+            candidates = [
+                os.path.join("C:\\", "Program Files", "Google", "Chrome", "Application", "chrome.exe"),
+                os.path.join("C:\\", "Program Files (x86)", "Google", "Chrome", "Application", "chrome.exe"),
+            ]
+
+        for candidate in candidates:
+            if os.path.exists(candidate):
+                return candidate
+        return None
+
+    def resolve_browser_profile(self) -> tuple[str, str | None]:
+        browser_name = os.getenv("TJ_BROWSER", "").strip().lower()
+        user_data_dir = os.getenv("TJ_USER_DATA_DIR")
+        local_appdata = os.getenv("LOCALAPPDATA", "")
+
+        if user_data_dir and not browser_name:
+            browser_name = "edge" if "Edge" in user_data_dir else "chrome"
+
+        candidates: list[tuple[str, str | None]]
+        if browser_name == "edge":
+            candidates = [("edge", user_data_dir or os.path.join(local_appdata, "Microsoft", "Edge", "User Data"))]
+        elif browser_name == "chrome":
+            candidates = [("chrome", user_data_dir or os.path.join(local_appdata, "Google", "Chrome", "User Data"))]
+        else:
+            candidates = [
+                ("chrome", user_data_dir or os.path.join(local_appdata, "Google", "Chrome", "User Data")),
+                ("edge", user_data_dir or os.path.join(local_appdata, "Microsoft", "Edge", "User Data")),
+            ]
+
+        for candidate_browser, candidate_dir in candidates:
+            if (
+                candidate_dir
+                and os.path.isdir(candidate_dir)
+                and self.browser_binary_path(candidate_browser)
+            ):
+                return candidate_browser, candidate_dir
+        return browser_name or "", user_data_dir
+
+    def format_auto_retry_error(self, exc: Exception) -> str:
+        message = str(exc).strip()
+        if not message:
+            return "The browser-profile retry did not complete."
+        if "Permission denied" in message or message.startswith("[("):
+            return (
+                "The automatic browser-profile retry could not read some locked browser files "
+                "from your live profile."
+            )
+        first_line = message.splitlines()[0].strip()
+        first_line = first_line.split("Stacktrace:")[0].strip()
+        if not first_line:
+            return "The browser-profile retry did not complete."
+        return first_line
+
+    def browser_process_running(self, browser_name: str) -> bool:
+        process_name = "msedge.exe" if browser_name == "edge" else "chrome.exe"
+        try:
+            result = subprocess.run(
+                ["tasklist", "/FI", f"IMAGENAME eq {process_name}"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+        except Exception:
+            return False
+
+        return process_name.lower() in (result.stdout or "").lower()
+
+    def prepare_selenium_profile(
+        self,
+        browser_name: str,
+        user_data_dir: str,
+        profile_dir: str,
+    ) -> tuple[str, str, str | None]:
+        if not env_flag("TJ_COPY_BROWSER_PROFILE", default=True):
+            return user_data_dir, profile_dir, None
+        if not self.browser_process_running(browser_name):
+            return user_data_dir, profile_dir, None
+
+        temp_profile_root = self.create_temp_browser_profile(user_data_dir, profile_dir)
+        return temp_profile_root, profile_dir, temp_profile_root
+
+    def create_temp_browser_profile(self, user_data_dir: str, profile_dir: str) -> str:
+        source_profile_dir = os.path.join(user_data_dir, profile_dir)
+        if not os.path.isdir(source_profile_dir):
+            raise RuntimeError(
+                f"The configured browser profile folder was not found: {source_profile_dir}"
+            )
+
+        temp_root = tempfile.mkdtemp(prefix="tj-browser-profile-")
+        local_state = os.path.join(user_data_dir, "Local State")
+        if os.path.isfile(local_state):
+            try:
+                shutil.copy2(local_state, os.path.join(temp_root, "Local State"))
+            except (PermissionError, OSError):
+                pass
+
+        self.copy_browser_profile_tree(
+            source_profile_dir,
+            os.path.join(temp_root, profile_dir),
+        )
+        return temp_root
+
+    def copy_browser_profile_tree(self, source_profile_dir: str, destination_profile_dir: str) -> None:
+        ignored_dir_names = {
+            "Cache",
+            "Code Cache",
+            "GPUCache",
+            "DawnCache",
+            "DawnGraphiteCache",
+            "DawnWebGPUCache",
+            "GrShaderCache",
+            "ShaderCache",
+            "Service Worker",
+            "blob_storage",
+            "Crashpad",
+            "Sessions",
+        }
+        ignored_file_names = {
+            "LOCK",
+            "LOCKFILE",
+        }
+
+        for current_root, dir_names, file_names in os.walk(source_profile_dir):
+            dir_names[:] = [name for name in dir_names if name not in ignored_dir_names]
+            relative_root = os.path.relpath(current_root, source_profile_dir)
+            destination_root = (
+                destination_profile_dir
+                if relative_root == "."
+                else os.path.join(destination_profile_dir, relative_root)
+            )
+            os.makedirs(destination_root, exist_ok=True)
+
+            for file_name in file_names:
+                if file_name in ignored_file_names or file_name.endswith("-journal"):
+                    continue
+
+                source_file = os.path.join(current_root, file_name)
+                destination_file = os.path.join(destination_root, file_name)
+                try:
+                    shutil.copy2(source_file, destination_file)
+                except (PermissionError, OSError):
+                    continue
+
+    def cleanup_temp_browser_profile(self, temp_profile_root: str | None) -> None:
+        if not temp_profile_root:
+            return
+        shutil.rmtree(temp_profile_root, ignore_errors=True)
 
     def fetch_html_with_selenium_profile(self, url: str) -> str:
         if webdriver is None:
@@ -406,7 +633,7 @@ class TraderJoesScraper(BaseStoreScraper):
                 "Run `pip install -r requirements.txt` first."
             )
 
-        driver = self.build_selenium_driver()
+        driver, temp_profile_root = self.build_selenium_driver()
         try:
             driver.get(url)
             time.sleep(self.selenium_initial_wait_seconds())
@@ -422,13 +649,31 @@ class TraderJoesScraper(BaseStoreScraper):
         finally:
             if not env_flag("TJ_KEEP_BROWSER_OPEN"):
                 driver.quit()
+                self.cleanup_temp_browser_profile(temp_profile_root)
 
     def build_selenium_driver(self):
-        browser_name = os.getenv("TJ_BROWSER", "chrome").strip().lower()
+        browser_name, user_data_dir = self.resolve_browser_profile()
+        if not browser_name:
+            browser_name = "chrome"
         headless = env_flag("TJ_HEADLESS")
-        user_data_dir = os.getenv("TJ_USER_DATA_DIR")
-        profile_dir = os.getenv("TJ_PROFILE_DIR")
-        binary = os.getenv("TJ_BROWSER_BINARY")
+        profile_dir = os.getenv("TJ_PROFILE_DIR", "Default")
+        binary = self.browser_binary_path(browser_name)
+        temp_profile_root = None
+
+        if not user_data_dir:
+            raise RuntimeError(
+                "No usable Chrome or Edge user-data directory was found for Trader Joe's automatic browser retry."
+            )
+        if not binary:
+            raise RuntimeError(
+                f"No installed {browser_name.title()} browser binary was found for Trader Joe's automatic browser retry."
+            )
+
+        user_data_dir, profile_dir, temp_profile_root = self.prepare_selenium_profile(
+            browser_name,
+            user_data_dir,
+            profile_dir,
+        )
 
         if browser_name == "edge":
             options = webdriver.EdgeOptions()
@@ -460,7 +705,7 @@ class TraderJoesScraper(BaseStoreScraper):
             )
 
         driver.set_page_load_timeout(int(os.getenv("TJ_PAGE_LOAD_TIMEOUT", "45")))
-        return driver
+        return driver, temp_profile_root
 
     def dismiss_common_banners_selenium(self, driver) -> None:
         if By is None:
@@ -504,7 +749,7 @@ class TraderJoesScraper(BaseStoreScraper):
         return float(os.getenv("TJ_INITIAL_WAIT_SECONDS", "3"))
 
     def selenium_manual_wait_seconds(self) -> float:
-        return float(os.getenv("TJ_MANUAL_WAIT_SECONDS", "10"))
+        return float(os.getenv("TJ_MANUAL_WAIT_SECONDS", "15"))
 
 
 class VonsScraper(BaseStoreScraper):
@@ -657,7 +902,7 @@ class VonsScraper(BaseStoreScraper):
         if not name or not pid:
             return None
 
-        unit = doc.get("unitOfMeasure") or doc.get("unitQuantity")
+        unit = normalize_display_unit(doc.get("unitQuantity"), doc.get("unitOfMeasure"))
         unit_price = format_unit_price_value(doc.get("pricePer"), unit)
 
         return ProductListing(

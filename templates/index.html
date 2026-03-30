@@ -15,25 +15,50 @@
       <div class="glow glow-right"></div>
 
       <header class="hero">
-        <p class="eyebrow">Trader Joe's vs Vons</p>
-        <h1>Search once. See both carts.</h1>
-        <p class="hero-copy">
-          Type a grocery item and compare live search matches from both stores, side-by-side,
-          with price, unit pricing, and direct product links.
-        </p>
+        <div class="hero-grid">
+          <div class="hero-main">
+            <p class="eyebrow">Trader Joe's vs Vons</p>
+            <h1>Search once. See both carts.</h1>
+            <p class="hero-copy">
+              Compare live grocery search matches from both stores with price, unit pricing,
+              and direct product links in one compact board.
+            </p>
 
-        <form class="search-form" action="/" method="get">
-          <label class="sr-only" for="q">Search for a grocery item</label>
-          <input
-            id="q"
-            name="q"
-            type="search"
-            placeholder="Try: greek yogurt, avocados, almond milk"
-            value="{{ query }}"
-            autocomplete="off"
-          >
-          <button type="submit">Compare Prices</button>
-        </form>
+            <form class="search-form" action="/" method="get">
+              <label class="sr-only" for="q">Search for a grocery item</label>
+              <input
+                id="q"
+                name="q"
+                type="search"
+                placeholder="Try: greek yogurt, avocados, almond milk"
+                value="{{ query }}"
+                autocomplete="off"
+              >
+              <button type="submit">Compare</button>
+            </form>
+          </div>
+
+          <aside class="hero-panel" aria-label="What this board does">
+            <div class="hero-stat">
+              <span class="hero-stat__label">Focus</span>
+              <strong>Fast side-by-side price checks</strong>
+            </div>
+            <div class="hero-stat">
+              <span class="hero-stat__label">Shows</span>
+              <strong>Price, unit cost, direct links</strong>
+            </div>
+            <div class="hero-stat">
+              <span class="hero-stat__label">Behavior</span>
+              <strong>Flags store blocks instead of hiding them</strong>
+            </div>
+          </aside>
+        </div>
+
+        <div class="hero-ticks" aria-label="Highlights">
+          <span>Live store scraping</span>
+          <span>Cheaper listing highlighted</span>
+          <span>Missing matches stay visible</span>
+        </div>
 
         {% if validation_error %}
           <div class="status-banner warning">{{ validation_error }}</div>
@@ -44,9 +69,11 @@
         <section class="summary-strip">
           {% for store_name, result in store_results.items() %}
             <article class="store-pill">
-              <span class="store-pill__label">{{ store_name }}</span>
-              <strong>{{ result.listings|length }} matches</strong>
-              <a href="{{ result.search_url }}" target="_blank" rel="noreferrer">Open {{ store_name }} search</a>
+              <div class="store-pill__topline">
+                <span class="store-pill__label">{{ store_name }}</span>
+                <strong>{{ result.listings|length }} matches</strong>
+              </div>
+              <a class="store-pill__link" href="{{ result.search_url }}" target="_blank" rel="noreferrer">Open store search</a>
               {% if result.error %}
                 <span class="store-pill__error">Search issue: {{ result.error }}</span>
               {% endif %}
@@ -61,12 +88,13 @@
               <h2>Best matches for "{{ query }}"</h2>
             </div>
             <p class="legend">
-              Green ribbons mark the cheaper option when both stores return a price.
+              Green marks the lower price when both stores publish one.
             </p>
           </section>
 
+          {% set primary_rows = matched_rows if matched_rows else comparison_rows %}
           <section class="comparison-table" aria-label="Comparison results">
-            {% for row in comparison_rows %}
+            {% for row in primary_rows %}
               <article class="comparison-row">
                 <div class="product-card {% if row.cheaper_store == "Trader Joe's" %}is-cheaper{% endif %}">
                   <div class="card-topline">
@@ -122,6 +150,59 @@
               </article>
             {% endfor %}
           </section>
+
+          {% if matched_rows and store_only_rows %}
+            <details class="secondary-results">
+              <summary>Additional single-store results ({{ store_only_rows|length }})</summary>
+              <section class="comparison-table comparison-table--secondary" aria-label="Additional single-store results">
+                {% for row in store_only_rows %}
+                  <article class="comparison-row">
+                    <div class="product-card {% if row.cheaper_store == "Trader Joe's" %}is-cheaper{% endif %}">
+                      <div class="card-topline">
+                        <span class="store-tag store-tag--tj">Trader Joe's</span>
+                      </div>
+
+                      {% if row.trader_joes %}
+                        <h3>{{ row.trader_joes.name }}</h3>
+                        <p class="price">{{ row.trader_joes.price|money }}</p>
+                        <p class="unit-price">
+                          {{ row.trader_joes.unit_price or "Unit price not listed" }}
+                        </p>
+                        <a href="{{ row.trader_joes.url }}" target="_blank" rel="noreferrer">Open product</a>
+                      {% else %}
+                        <div class="missing-state">
+                          <h3>No Trader Joe's match</h3>
+                          <p>This search did not return a comparable result from Trader Joe's.</p>
+                        </div>
+                      {% endif %}
+                    </div>
+
+                    <div class="versus-marker">vs</div>
+
+                    <div class="product-card {% if row.cheaper_store == "Vons" %}is-cheaper{% endif %}">
+                      <div class="card-topline">
+                        <span class="store-tag store-tag--vons">Vons</span>
+                      </div>
+
+                      {% if row.vons %}
+                        <h3>{{ row.vons.name }}</h3>
+                        <p class="price">{{ row.vons.price|money }}</p>
+                        <p class="unit-price">
+                          {{ row.vons.unit_price or "Unit price not listed" }}
+                        </p>
+                        <a href="{{ row.vons.url }}" target="_blank" rel="noreferrer">Open product</a>
+                      {% else %}
+                        <div class="missing-state">
+                          <h3>No Vons match</h3>
+                          <p>This search did not return a comparable result from Vons.</p>
+                        </div>
+                      {% endif %}
+                    </div>
+                  </article>
+                {% endfor %}
+              </section>
+            </details>
+          {% endif %}
         {% else %}
           <section class="empty-state">
             <h2>No results yet for "{{ query }}"</h2>
@@ -132,11 +213,11 @@
         <section class="intro-grid">
           <article>
             <p class="eyebrow">What it shows</p>
-            <h2>Product name, price, unit price, and the direct listing page.</h2>
+            <h2>Product name, shelf price, unit price, and the direct listing page.</h2>
           </article>
           <article>
             <p class="eyebrow">How it behaves</p>
-            <h2>Missing items stay visible, and request failures surface as friendly warnings.</h2>
+            <h2>Missing items stay visible, and request failures surface as clear warnings.</h2>
           </article>
         </section>
       {% endif %}

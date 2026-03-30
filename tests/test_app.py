@@ -44,7 +44,7 @@ class AppTests(unittest.TestCase):
         body = response.get_data(as_text=True)
         self.assertEqual(response.status_code, 200)
         self.assertIn("0 matches", body)
-        self.assertIn("Open Trader Joe&#39;s search", body)
+        self.assertIn("Open store search", body)
         self.assertIn("No results yet for", body)
 
 
