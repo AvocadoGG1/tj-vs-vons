@@ -231,6 +231,18 @@ class ComparisonTests(unittest.TestCase):
         base_fetch.assert_called_once()
         selenium_fetch.assert_called_once()
 
+    def test_trader_joes_auto_retry_is_off_unless_enabled(self):
+        scraper = TraderJoesScraper()
+        with (
+            patch("grocery_compare.scrapers.webdriver", object()),
+            patch.object(scraper, "resolve_browser_profile", return_value=("chrome", "profile-dir")),
+        ):
+            with patch.dict("os.environ"):
+                os.environ.pop("TJ_AUTO_SELENIUM_PROFILE", None)
+                self.assertFalse(scraper.should_auto_retry_with_profile())
+            with patch.dict("os.environ", {"TJ_AUTO_SELENIUM_PROFILE": "1"}):
+                self.assertTrue(scraper.should_auto_retry_with_profile())
+
     def test_trader_joes_search_reports_auto_retry_failure(self):
         scraper = TraderJoesScraper()
         blocked_html = "<html><title>Access Denied</title></html>"

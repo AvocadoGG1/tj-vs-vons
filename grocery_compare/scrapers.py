@@ -459,7 +459,7 @@ class TraderJoesScraper(BaseStoreScraper):
         return bool(os.getenv("TJ_USER_DATA_DIR"))
 
     def should_auto_retry_with_profile(self) -> bool:
-        if not env_flag("TJ_AUTO_SELENIUM_PROFILE", default=True):
+        if not env_flag("TJ_AUTO_SELENIUM_PROFILE"):
             return False
         if webdriver is None:
             return False

@@ -106,7 +106,6 @@ Ensure-Venv
 Ensure-Pip
 Ensure-PythonPackages
 Ensure-PlaywrightChromium
-$env:TJ_AUTO_SELENIUM_PROFILE = "1"
 Set-TjProfileEnv
 
 Write-Host "Starting app at http://127.0.0.1:5000"
